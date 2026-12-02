@@ -159,3 +159,11 @@ class MacrosQuery:
     height_cm: object
     activity: str
     goal: str
+
+
+@dataclass
+class MacrosResponse:
+    activity: str
+    daily_targets: dict
+    bmr: int
+    tdee: int
