@@ -3,10 +3,9 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
-from adapters.database import DatabaseAdapter
-from adapters.macros import MacrosServiceAdapter
 from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
+from facades.data_targets import DataTargetsFacade
 from factories.records import (
     burned_calories,
     create_activity_logged,
@@ -44,7 +43,7 @@ def log_activity():
 
 
 def _log_activity():
-    database = DatabaseAdapter.get_instance()
+    data_targets = DataTargetsFacade.get_instance()
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return error("body must be a json object")
@@ -62,7 +61,7 @@ def _log_activity():
     if minutes == int(minutes):
         minutes = int(minutes)
 
-    activity_records = database.get_activities()
+    activity_records = data_targets.get_activities()
     found = next(
         (row for row in activity_records if row.name == incoming.type),
         None,
@@ -74,9 +73,9 @@ def _log_activity():
     logged_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     entry = create_log_row(incoming.type, minutes, logged_at)
 
-    log_records = database.get_logs()
+    log_records = data_targets.get_logs()
     log_records.append(entry)
-    database.update_logs(log_records)
+    data_targets.update_logs(log_records)
 
     now = datetime.now()
     week_start = now - timedelta(days=7)
@@ -92,7 +91,7 @@ def _log_activity():
         if row is not None:
             week_total += burned_calories(row.calories_per_60_min, item.minutes)
 
-    notice_records = database.get_notices()
+    notice_records = data_targets.get_notices()
     notice_records.append(
         create_activity_logged(
             {
@@ -107,7 +106,7 @@ def _log_activity():
     if week_total >= 500:
         notice_records.append(create_weekly_goal_reached(week_total, entry.logged_at))
 
-    database.update_notices(notice_records)
+    data_targets.update_notices(notice_records)
     response = create_log_response(
         entry,
         calories,
@@ -121,19 +120,19 @@ def _log_activity():
 @app.route("/log/undo", methods=["POST"])
 @request_log
 def undo_log():
-    database = DatabaseAdapter.get_instance()
-    log_records = database.get_logs()
+    data_targets = DataTargetsFacade.get_instance()
+    log_records = data_targets.get_logs()
     if not log_records:
         return error("nothing to undo")
     removed = log_records.pop()
-    database.update_logs(log_records)
+    data_targets.update_logs(log_records)
     return jsonify(asdict(removed)), 200
 
 
 @app.route("/notices", methods=["GET"])
 @request_log
 def list_notices():
-    notice_records = DatabaseAdapter.get_instance().get_notices()
+    notice_records = DataTargetsFacade.get_instance().get_notices()
     return jsonify([asdict(row) for row in notice_records])
 
 
@@ -152,7 +151,7 @@ def stats():
 @app.route("/activities", methods=["GET"])
 @request_log
 def list_activities():
-    activity_records = DatabaseAdapter.get_instance().get_activities()
+    activity_records = DataTargetsFacade.get_instance().get_activities()
     return jsonify([asdict(row) for row in activity_records])
 
 
@@ -187,12 +186,12 @@ def _add_activity():
         calories = int(calories)
     incoming.calories_per_60_min = calories
 
-    database = DatabaseAdapter.get_instance()
-    activity_records = database.get_activities()
+    data_targets = DataTargetsFacade.get_instance()
+    activity_records = data_targets.get_activities()
     if any(row.name == incoming.name for row in activity_records):
         return error("activity already exists")
 
-    database.update_activities(
+    data_targets.update_activities(
         [create_activity_record(incoming.name, incoming.calories_per_60_min)]
     )
     response = create_activity_response(incoming)
@@ -206,7 +205,7 @@ def calories():
 
 
 def _calories():
-    database = DatabaseAdapter.get_instance()
+    data_targets = DataTargetsFacade.get_instance()
     incoming = create_period_request(request.args.get("period"))
     now = datetime.now()
     try:
@@ -221,8 +220,8 @@ def _calories():
     else:
         start = now - timedelta(days=30)
 
-    log_records = database.get_logs()
-    activity_records = database.get_activities()
+    log_records = data_targets.get_logs()
+    activity_records = data_targets.get_activities()
     total = 0
     matched = []
     for item in log_records:
@@ -303,7 +302,7 @@ def _save_user():
     incoming.weight_kg = weight_kg
     incoming.height_cm = height_cm
     incoming.goal = goal
-    DatabaseAdapter.get_instance().update_user(incoming)
+    DataTargetsFacade.get_instance().update_user(incoming)
 
     response = create_user_profile_response(incoming)
     return jsonify(asdict(response)), 200
@@ -316,7 +315,7 @@ def daily_targets():
 
 
 def _daily_targets():
-    database = DatabaseAdapter.get_instance()
+    data_targets = DataTargetsFacade.get_instance()
     incoming = create_period_request(request.args.get("period"))
     now = datetime.now()
     try:
@@ -331,7 +330,7 @@ def _daily_targets():
     else:
         start = now - timedelta(days=30)
 
-    user_data = database.get_user()
+    user_data = data_targets.get_user()
     if user_data is None:
         return error("user is not saved")
     required = ("age", "gender", "weight_kg", "height_cm", "goal")
@@ -344,8 +343,8 @@ def _daily_targets():
 
     user_records = create_user_records(user_data)
     saved_user = user_records[0]
-    log_records = database.get_logs()
-    activity_records = database.get_activities()
+    log_records = data_targets.get_logs()
+    activity_records = data_targets.get_activities()
     total = 0
     for item in log_records:
         when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
@@ -378,7 +377,7 @@ def _daily_targets():
             level = name
 
     try:
-        macros = MacrosServiceAdapter.get_instance().get_targets(
+        macros = data_targets.get_targets(
             age=saved_user.age,
             gender=gender,
             weight_kg=saved_user.weight_kg,
