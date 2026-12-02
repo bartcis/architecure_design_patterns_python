@@ -1,11 +1,10 @@
 import json
-import urllib.parse
-import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
+from adapters.macros import MacrosServiceAdapter
 from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
 from factories.records import (
@@ -21,7 +20,6 @@ from factories.records import (
     create_log_request,
     create_log_response,
     create_log_row,
-    create_macros_query,
     create_notice_records,
     create_period_request,
     create_request_stats_response,
@@ -31,7 +29,7 @@ from factories.records import (
     create_user_request,
     create_weekly_goal_reached,
 )
-from models.const import ACTIVITY_FOR_API, CAL_PER_HOUR, LIFESTYLE_ACTIVITY
+from models.const import CAL_PER_HOUR, LIFESTYLE_ACTIVITY
 from models.enums import ActivityLevel, Gender, Period
 from singletons.requests import RequestsSingleton
 
@@ -401,25 +399,15 @@ def _daily_targets():
         if weekly_calories >= band["min_calories_per_week"]:
             level = name
 
-    api_activity = ACTIVITY_FOR_API[level]
-    query = create_macros_query(
-        saved_user.age,
-        gender.value,
-        saved_user.weight_kg,
-        saved_user.height_cm,
-        api_activity,
-        saved_user.goal,
-    )
-    query_string = urllib.parse.urlencode(asdict(query))
-    url = "https://calorieapiadmin.com/api/v1/public/calc/macros?" + query_string
     try:
-        outgoing = urllib.request.Request(
-            url,
-            headers={"User-Agent": "calorie-lab/1.0"},
+        macros = MacrosServiceAdapter.get_instance().get_targets(
+            age=saved_user.age,
+            gender=gender,
+            weight_kg=saved_user.weight_kg,
+            height_cm=saved_user.height_cm,
+            activity_level=level,
+            goal=saved_user.goal,
         )
-        remote = urllib.request.urlopen(outgoing, timeout=10)
-        payload = json.loads(remote.read().decode())
-        remote.close()
     except Exception as err:
         print("macros api failed", err)
         return error("could not load daily targets"), 502
@@ -430,10 +418,10 @@ def _daily_targets():
         total,
         weekly_calories,
         activity_level,
-        api_activity,
-        payload.get("daily_targets"),
-        payload.get("bmr"),
-        payload.get("tdee"),
+        macros.activity,
+        macros.daily_targets,
+        macros.bmr,
+        macros.tdee,
     )
     return jsonify(asdict(response))
 

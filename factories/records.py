@@ -17,6 +17,7 @@ from models.data import (
     UserRecord,
     UserRequest,
     WeeklyGoalReached,
+    MacrosResponse
 )
 
 
@@ -211,6 +212,19 @@ def create_macros_query(
         goal=goal,
     )
 
+def create_macros_response(
+    activity,
+    daily_targets,
+    bmr,
+    tdee,
+):
+    return MacrosResponse(
+        activity=activity,
+        daily_targets=daily_targets,
+        bmr=bmr,
+        tdee=tdee,
+    )
+    goal,
 
 def burned_calories(calories_per_60_min, minutes):
     return int(round(calories_per_60_min * minutes / 60))
