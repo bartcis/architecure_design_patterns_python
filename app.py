@@ -1,55 +1,35 @@
-import json
-import urllib.parse
-import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
+from adapters.database import DatabaseAdapter
+from adapters.macros import MacrosAdapter, MacrosAdapterError
 from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
 from factories.records import (
     burned_calories,
     create_activity_logged,
     create_activity_record,
-    create_activity_records,
     create_activity_request,
     create_activity_response,
     create_calories_log,
     create_error,
-    create_log_records,
     create_log_request,
     create_log_response,
     create_log_row,
-    create_macros_query,
-    create_notice_records,
     create_period_request,
     create_request_stats_response,
     create_targets_response,
     create_user_profile_response,
-    create_user_records,
     create_user_request,
     create_weekly_goal_reached,
 )
-from models.const import ACTIVITY_FOR_API, CAL_PER_HOUR, LIFESTYLE_ACTIVITY
+from models.const import CAL_PER_HOUR, LIFESTYLE_ACTIVITY
 from models.enums import ActivityLevel, Gender, Period
 from singletons.requests import RequestsSingleton
 
 app = Flask(__name__)
-
-
-def read_json(path, default):
-    try:
-        with open(path, "r") as source:
-            return json.loads(source.read())
-    except Exception as err:
-        print("could not read", path, err)
-        return default
-
-
-def write_json(path, value):
-    with open(path, "w") as destination:
-        destination.write(json.dumps(value, indent=2))
 
 
 def error(message, status=400):
@@ -80,7 +60,8 @@ def _log_activity():
     if minutes == int(minutes):
         minutes = int(minutes)
 
-    activity_records = create_activity_records(read_json("data/activities.json", []))
+    database = DatabaseAdapter.get_instance()
+    activity_records = database.get_activities()
     found = next(
         (row for row in activity_records if row.name == incoming.type),
         None,
@@ -92,9 +73,9 @@ def _log_activity():
     logged_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     entry = create_log_row(incoming.type, minutes, logged_at)
 
-    log_records = create_log_records(read_json("data/logs.json", []))
+    log_records = database.get_logs()
     log_records.append(entry)
-    write_json("data/logs.json", [asdict(row) for row in log_records])
+    database.save_logs([asdict(row) for row in log_records])
 
     now = datetime.now()
     week_start = now - timedelta(days=7)
@@ -110,7 +91,7 @@ def _log_activity():
         if row is not None:
             week_total += burned_calories(row.calories_per_60_min, item.minutes)
 
-    notice_records = create_notice_records(read_json("data/notices.json", []))
+    notice_records = database.get_notices()
     notice_records.append(
         create_activity_logged(
             {
@@ -125,7 +106,7 @@ def _log_activity():
     if week_total >= 500:
         notice_records.append(create_weekly_goal_reached(week_total, entry.logged_at))
 
-    write_json("data/notices.json", [asdict(row) for row in notice_records])
+    database.save_notices([asdict(row) for row in notice_records])
     response = create_log_response(
         entry,
         calories,
@@ -139,18 +120,20 @@ def _log_activity():
 @app.route("/log/undo", methods=["POST"])
 @request_log
 def undo_log():
-    log_records = create_log_records(read_json("data/logs.json", []))
+    database = DatabaseAdapter.get_instance()
+    log_records = database.get_logs()
     if not log_records:
         return error("nothing to undo")
     removed = log_records.pop()
-    write_json("data/logs.json", [asdict(row) for row in log_records])
+    database.save_logs([asdict(row) for row in log_records])
     return jsonify(asdict(removed)), 200
 
 
 @app.route("/notices", methods=["GET"])
 @request_log
 def list_notices():
-    notice_records = create_notice_records(read_json("data/notices.json", []))
+    database = DatabaseAdapter.get_instance()
+    notice_records = database.get_notices()
     return jsonify([asdict(row) for row in notice_records])
 
 
@@ -169,7 +152,8 @@ def stats():
 @app.route("/activities", methods=["GET"])
 @request_log
 def list_activities():
-    activity_records = create_activity_records(read_json("data/activities.json", []))
+    database = DatabaseAdapter.get_instance()
+    activity_records = database.get_activities()
     return jsonify([asdict(row) for row in activity_records])
 
 
@@ -204,15 +188,15 @@ def _add_activity():
         calories = int(calories)
     incoming.calories_per_60_min = calories
 
-    activity_records = create_activity_records(read_json("data/activities.json", []))
+    database = DatabaseAdapter.get_instance()
+    activity_records = database.get_activities()
     if any(row.name == incoming.name for row in activity_records):
         return error("activity already exists")
 
     activity_records.append(
         create_activity_record(incoming.name, incoming.calories_per_60_min)
     )
-    write_json(
-        "data/activities.json",
+    database.save_activities(
         [
             {
                 "name": row.name,
@@ -246,8 +230,9 @@ def _calories():
     else:
         start = now - timedelta(days=30)
 
-    log_records = create_log_records(read_json("data/logs.json", []))
-    activity_records = create_activity_records(read_json("data/activities.json", []))
+    database = DatabaseAdapter.get_instance()
+    log_records = database.get_logs()
+    activity_records = database.get_activities()
     total = 0
     matched = []
     for item in log_records:
@@ -328,7 +313,7 @@ def _save_user():
     incoming.weight_kg = weight_kg
     incoming.height_cm = height_cm
     incoming.goal = goal
-    write_json("data/user.json", asdict(incoming))
+    DatabaseAdapter.get_instance().save_user(asdict(incoming))
 
     response = create_user_profile_response(incoming)
     return jsonify(asdict(response)), 200
@@ -355,21 +340,21 @@ def _daily_targets():
     else:
         start = now - timedelta(days=30)
 
-    user_data = read_json("data/user.json", None)
+    database = DatabaseAdapter.get_instance()
+    user_data = database.get_user()
     if user_data is None:
         return error("user is not saved")
-    required = ("age", "gender", "weight_kg", "height_cm", "goal")
-    if any(key not in user_data for key in required):
+    required = (user_data.age, user_data.gender, user_data.weight_kg, user_data.height_cm, user_data.goal)
+    if any(value is None for value in required):
         return error("saved user is missing details")
     try:
-        gender = Gender(user_data["gender"])
+        gender = Gender(user_data.gender)
     except ValueError:
         return error("saved user gender is not supported")
 
-    user_records = create_user_records(user_data)
-    saved_user = user_records[0]
-    log_records = create_log_records(read_json("data/logs.json", []))
-    activity_records = create_activity_records(read_json("data/activities.json", []))
+    saved_user = user_data
+    log_records = database.get_logs()
+    activity_records = database.get_activities()
     total = 0
     for item in log_records:
         when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
@@ -401,27 +386,16 @@ def _daily_targets():
         if weekly_calories >= band["min_calories_per_week"]:
             level = name
 
-    api_activity = ACTIVITY_FOR_API[level]
-    query = create_macros_query(
-        saved_user.age,
-        gender.value,
-        saved_user.weight_kg,
-        saved_user.height_cm,
-        api_activity,
-        saved_user.goal,
-    )
-    query_string = urllib.parse.urlencode(asdict(query))
-    url = "https://calorieapiadmin.com/api/v1/public/calc/macros?" + query_string
     try:
-        outgoing = urllib.request.Request(
-            url,
-            headers={"User-Agent": "calorie-lab/1.0"},
+        payload = MacrosAdapter.get_instance().get_targets(
+            saved_user.age,
+            gender.value,
+            saved_user.weight_kg,
+            saved_user.height_cm,
+            level,
+            saved_user.goal,
         )
-        remote = urllib.request.urlopen(outgoing, timeout=10)
-        payload = json.loads(remote.read().decode())
-        remote.close()
-    except Exception as err:
-        print("macros api failed", err)
+    except MacrosAdapterError:
         return error("could not load daily targets"), 502
 
     activity_level = level.value.replace("_", " ")
@@ -430,10 +404,10 @@ def _daily_targets():
         total,
         weekly_calories,
         activity_level,
-        api_activity,
-        payload.get("daily_targets"),
-        payload.get("bmr"),
-        payload.get("tdee"),
+        payload.activity,
+        payload.daily_targets,
+        payload.bmr,
+        payload.tdee,
     )
     return jsonify(asdict(response))
 

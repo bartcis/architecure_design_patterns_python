@@ -10,6 +10,7 @@ from models.data import (
     LogResponse,
     LogRow,
     MacrosQuery,
+    MacrosResponse,
     PeriodRequest,
     RequestStatsResponse,
     TargetsResponse,
@@ -211,6 +212,14 @@ def create_macros_query(
         goal=goal,
     )
 
+def create_macros_response(activity, daily_targets, bmr, tdee):
+    return MacrosResponse(
+        activity=activity,
+        daily_targets=daily_targets,
+        bmr=bmr,
+        tdee=tdee,
+    )
 
 def burned_calories(calories_per_60_min, minutes):
     return int(round(calories_per_60_min * minutes / 60))
+
