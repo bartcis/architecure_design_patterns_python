@@ -3,8 +3,8 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
-from adapters.database import DatabaseAdapter
-from adapters.macros import MacrosAdapter, MacrosAdapterError
+from adapters.macros import MacrosAdapterError
+from facades.data_target import DataTargetFacade
 from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
 from factories.records import (
@@ -60,8 +60,8 @@ def _log_activity():
     if minutes == int(minutes):
         minutes = int(minutes)
 
-    database = DatabaseAdapter.get_instance()
-    activity_records = database.get_activities()
+    data = DataTargetFacade.get_instance()
+    activity_records = data.get_activities()
     found = next(
         (row for row in activity_records if row.name == incoming.type),
         None,
@@ -73,9 +73,9 @@ def _log_activity():
     logged_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     entry = create_log_row(incoming.type, minutes, logged_at)
 
-    log_records = database.get_logs()
+    log_records = data.get_logs()
     log_records.append(entry)
-    database.save_logs([asdict(row) for row in log_records])
+    data.save_logs([asdict(row) for row in log_records])
 
     now = datetime.now()
     week_start = now - timedelta(days=7)
@@ -91,7 +91,7 @@ def _log_activity():
         if row is not None:
             week_total += burned_calories(row.calories_per_60_min, item.minutes)
 
-    notice_records = database.get_notices()
+    notice_records = data.get_notices()
     notice_records.append(
         create_activity_logged(
             {
@@ -106,7 +106,7 @@ def _log_activity():
     if week_total >= 500:
         notice_records.append(create_weekly_goal_reached(week_total, entry.logged_at))
 
-    database.save_notices([asdict(row) for row in notice_records])
+    data.save_notices([asdict(row) for row in notice_records])
     response = create_log_response(
         entry,
         calories,
@@ -120,20 +120,20 @@ def _log_activity():
 @app.route("/log/undo", methods=["POST"])
 @request_log
 def undo_log():
-    database = DatabaseAdapter.get_instance()
-    log_records = database.get_logs()
+    data = DataTargetFacade.get_instance()
+    log_records = data.get_logs()
     if not log_records:
         return error("nothing to undo")
     removed = log_records.pop()
-    database.save_logs([asdict(row) for row in log_records])
+    data.save_logs([asdict(row) for row in log_records])
     return jsonify(asdict(removed)), 200
 
 
 @app.route("/notices", methods=["GET"])
 @request_log
 def list_notices():
-    database = DatabaseAdapter.get_instance()
-    notice_records = database.get_notices()
+    data = DataTargetFacade.get_instance()
+    notice_records = data.get_notices()
     return jsonify([asdict(row) for row in notice_records])
 
 
@@ -152,8 +152,8 @@ def stats():
 @app.route("/activities", methods=["GET"])
 @request_log
 def list_activities():
-    database = DatabaseAdapter.get_instance()
-    activity_records = database.get_activities()
+    data = DataTargetFacade.get_instance()
+    activity_records = data.get_activities()
     return jsonify([asdict(row) for row in activity_records])
 
 
@@ -188,15 +188,15 @@ def _add_activity():
         calories = int(calories)
     incoming.calories_per_60_min = calories
 
-    database = DatabaseAdapter.get_instance()
-    activity_records = database.get_activities()
+    data = DataTargetFacade.get_instance()
+    activity_records = data.get_activities()
     if any(row.name == incoming.name for row in activity_records):
         return error("activity already exists")
 
     activity_records.append(
         create_activity_record(incoming.name, incoming.calories_per_60_min)
     )
-    database.save_activities(
+    data.save_activities(
         [
             {
                 "name": row.name,
@@ -230,9 +230,9 @@ def _calories():
     else:
         start = now - timedelta(days=30)
 
-    database = DatabaseAdapter.get_instance()
-    log_records = database.get_logs()
-    activity_records = database.get_activities()
+    data = DataTargetFacade.get_instance()
+    log_records = data.get_logs()
+    activity_records = data.get_activities()
     total = 0
     matched = []
     for item in log_records:
@@ -313,7 +313,7 @@ def _save_user():
     incoming.weight_kg = weight_kg
     incoming.height_cm = height_cm
     incoming.goal = goal
-    DatabaseAdapter.get_instance().save_user(asdict(incoming))
+    DataTargetFacade.get_instance().save_user(asdict(incoming))
 
     response = create_user_profile_response(incoming)
     return jsonify(asdict(response)), 200
@@ -340,8 +340,8 @@ def _daily_targets():
     else:
         start = now - timedelta(days=30)
 
-    database = DatabaseAdapter.get_instance()
-    user_data = database.get_user()
+    data = DataTargetFacade.get_instance()
+    user_data = data.get_user()
     if user_data is None:
         return error("user is not saved")
     required = (user_data.age, user_data.gender, user_data.weight_kg, user_data.height_cm, user_data.goal)
@@ -353,8 +353,8 @@ def _daily_targets():
         return error("saved user gender is not supported")
 
     saved_user = user_data
-    log_records = database.get_logs()
-    activity_records = database.get_activities()
+    log_records = data.get_logs()
+    activity_records = data.get_activities()
     total = 0
     for item in log_records:
         when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
@@ -387,7 +387,7 @@ def _daily_targets():
             level = name
 
     try:
-        payload = MacrosAdapter.get_instance().get_targets(
+        payload = DataTargetFacade.get_instance().get_targets(
             saved_user.age,
             gender.value,
             saved_user.weight_kg,
