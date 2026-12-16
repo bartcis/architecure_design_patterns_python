@@ -1,20 +1,16 @@
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from factories.records import (
-    create_activity_logged,
-    create_calories_log,
-    create_log_row,
-    create_weekly_goal_reached,
+from business_rules.commands import LogSessionCommand, UndoLastSessionCommand
+from business_rules.strategies import (
+    DayStrategy,
+    MonthStrategy,
+    PeriodWindow,
+    WeekStrategy,
 )
+from business_rules.states import GoalNotReachedState, GoalReachedState
+from factories.records import create_calories_log
 from models.const import LIFESTYLE_ACTIVITY
 from models.enums import ActivityLevel, Gender, Period
-
-
-@dataclass
-class PeriodWindow:
-    start: datetime
-    end: datetime
 
 
 class BusinessRulesService:
@@ -31,18 +27,18 @@ class BusinessRulesService:
 
     def resolve_period_window(self, period):
         try:
-            period = Period(period)
+            strategy = self._get_period_strategy(period)
         except (TypeError, ValueError):
             return None
 
-        end = datetime.now()
-        if period == Period.DAY:
-            start = end - timedelta(days=1)
-        elif period == Period.WEEK:
-            start = end - timedelta(days=7)
-        else:
-            start = end - timedelta(days=30)
-        return PeriodWindow(start=start, end=end)
+        return strategy.get_window(datetime.now())
+
+    def _get_period_strategy(self, period):
+        return {
+            Period.DAY: DayStrategy(),
+            Period.WEEK: WeekStrategy(),
+            Period.MONTH: MonthStrategy(),
+        }[Period(period)]
 
     def sum_burned_calories(self, activities, logs, start, end):
         total = 0
@@ -67,13 +63,8 @@ class BusinessRulesService:
             matched.append(create_calories_log(log, calories))
         return total, matched
 
-    def scale_weekly_calories(self, total, period):
-        period = Period(period)
-        if period == Period.DAY:
-            return total * 7
-        if period == Period.WEEK:
-            return total
-        return int(round(total * 7 / 30))
+    def scale_calories(self, total, period):
+        return self._get_period_strategy(period).scale_calories(total)
 
     def calculate_calories(self, calories_per_60_min, minutes):
         return int(round(calories_per_60_min * minutes / 60))
@@ -94,43 +85,18 @@ class BusinessRulesService:
         return level
 
     def build_notices(self, entry, calories, weekly_calories):
-        notices = [
-            create_activity_logged(
-                {
-                    "event": "activity_logged",
-                    "type": entry.type,
-                    "minutes": entry.minutes,
-                    "calories": calories,
-                    "at": entry.logged_at,
-                }
-            )
-        ]
-        if weekly_calories >= 500:
-            notices.append(
-                create_weekly_goal_reached(weekly_calories, entry.logged_at)
-            )
-        return notices
+        state = (
+            GoalReachedState()
+            if weekly_calories >= 500
+            else GoalNotReachedState()
+        )
+        return state.handle(entry, calories, weekly_calories)
 
     def log_session(self, activity, minutes, activities, logs):
-        logged_at = datetime.now().replace(microsecond=0)
-        entry = create_log_row(
-            activity.name,
-            minutes,
-            logged_at.strftime("%Y-%m-%dT%H:%M:%S"),
-        )
-        calories = self.calculate_calories(activity.calories_per_60_min, minutes)
-
-        logs_with_entry = [*logs, entry]
-        weekly_calories, _ = self.sum_burned_calories(
-            activities=activities,
-            logs=logs_with_entry,
-            start=logged_at - timedelta(days=7),
-            end=logged_at,
-        )
-        return entry, calories, weekly_calories
+        command = LogSessionCommand(self)
+        return command.execute(activity, minutes, activities, logs)
 
     def undo_last(self, logs):
-        if not logs:
-            return None
-        return logs.pop()
+        command = UndoLastSessionCommand(self)
+        return command.execute(logs)
 

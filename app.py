@@ -306,7 +306,7 @@ def _daily_targets():
         start=time_window.start,
         end=time_window.end,
     )
-    weekly_calories = business_rules.scale_weekly_calories(total, period)
+    weekly_calories = business_rules.scale_calories(total, period)
     level = business_rules.choose_lifestyle(weekly_calories, gender)
 
     try:
@@ -319,7 +319,7 @@ def _daily_targets():
             saved_user.goal,
         )
     except MacrosAdapterError:
-        return error("could not load daily targets"), 502
+        return error("could not load daily targets", 502)
 
     activity_level = level.value.replace("_", " ")
     response = create_targets_response(
