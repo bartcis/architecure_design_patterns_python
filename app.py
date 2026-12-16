@@ -1,5 +1,4 @@
 from dataclasses import asdict
-from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 
@@ -8,26 +7,22 @@ from facades.data_target import DataTargetFacade
 from builders.calories_response import CaloriesResponseBuilder
 from decorators.request_log import request_log
 from factories.records import (
-    burned_calories,
-    create_activity_logged,
     create_activity_record,
     create_activity_request,
     create_activity_response,
-    create_calories_log,
     create_error,
     create_log_request,
     create_log_response,
-    create_log_row,
     create_period_request,
     create_request_stats_response,
     create_targets_response,
     create_user_profile_response,
     create_user_request,
-    create_weekly_goal_reached,
 )
-from models.const import CAL_PER_HOUR, LIFESTYLE_ACTIVITY
-from models.enums import ActivityLevel, Gender, Period
+from models.const import CAL_PER_HOUR
+from models.enums import Gender, Period
 from singletons.requests import RequestsSingleton
+from business_rules.service import BusinessRulesService
 
 app = Flask(__name__)
 
@@ -35,6 +30,7 @@ app = Flask(__name__)
 def error(message, status=400):
     return jsonify(asdict(create_error(message))), status
 
+business_rules = BusinessRulesService.get_instance()
 
 @app.route("/log", methods=["POST"])
 @request_log
@@ -69,42 +65,20 @@ def _log_activity():
     if found is None:
         return error("unknown activity")
 
-    calories = burned_calories(found.calories_per_60_min, minutes)
-    logged_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    entry = create_log_row(incoming.type, minutes, logged_at)
-
     log_records = data.get_logs()
+    entry, calories, week_total = business_rules.log_session(
+        activity=found,
+        minutes=minutes,
+        activities=activity_records,
+        logs=log_records,
+    )
     log_records.append(entry)
     data.save_logs([asdict(row) for row in log_records])
 
-    now = datetime.now()
-    week_start = now - timedelta(days=7)
-    week_total = 0
-    for item in log_records:
-        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
-        if not (week_start <= when <= now):
-            continue
-        row = next(
-            (activity for activity in activity_records if activity.name == item.type),
-            None,
-        )
-        if row is not None:
-            week_total += burned_calories(row.calories_per_60_min, item.minutes)
-
     notice_records = data.get_notices()
-    notice_records.append(
-        create_activity_logged(
-            {
-                "event": "activity_logged",
-                "type": entry.type,
-                "minutes": entry.minutes,
-                "calories": calories,
-                "at": entry.logged_at,
-            }
-        )
+    notice_records.extend(
+        business_rules.build_notices(entry, calories, week_total)
     )
-    if week_total >= 500:
-        notice_records.append(create_weekly_goal_reached(week_total, entry.logged_at))
 
     data.save_notices([asdict(row) for row in notice_records])
     response = create_log_response(
@@ -122,9 +96,9 @@ def _log_activity():
 def undo_log():
     data = DataTargetFacade.get_instance()
     log_records = data.get_logs()
-    if not log_records:
+    removed = business_rules.undo_last(log_records)
+    if removed is None:
         return error("nothing to undo")
-    removed = log_records.pop()
     data.save_logs([asdict(row) for row in log_records])
     return jsonify(asdict(removed)), 200
 
@@ -217,40 +191,19 @@ def calories():
 
 def _calories():
     incoming = create_period_request(request.args.get("period"))
-    now = datetime.now()
-    try:
-        period = Period(incoming.period)
-    except ValueError:
+    time_window = business_rules.resolve_period_window(incoming.period)
+    if time_window is None:
         return error("period must be day, week or month")
-
-    if period == Period.DAY:
-        start = now - timedelta(days=1)
-    elif period == Period.WEEK:
-        start = now - timedelta(days=7)
-    else:
-        start = now - timedelta(days=30)
-
-    data = DataTargetFacade.get_instance()
-    log_records = data.get_logs()
-    activity_records = data.get_activities()
-    total = 0
-    matched = []
-    for item in log_records:
-        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
-        if not (start <= when <= now):
-            continue
-        row = next(
-            (activity for activity in activity_records if activity.name == item.type),
-            None,
-        )
-        if row is None:
-            continue
-        burned = burned_calories(row.calories_per_60_min, item.minutes)
-        total += burned
-        matched.append(create_calories_log(item, burned))
+    facade = DataTargetFacade.get_instance()
+    total, matched = business_rules.sum_burned_calories(
+        activities=facade.get_activities(),
+        logs=facade.get_logs(),
+        start=time_window.start,
+        end=time_window.end
+    )
 
     builder = CaloriesResponseBuilder()
-    builder.set_window(period, start, now)
+    builder.set_window(incoming.period, time_window.start, time_window.end)
     builder.add_totals(total, len(matched))
     builder.add_logs(matched)
     return jsonify(builder.get_result().to_dict())
@@ -327,18 +280,10 @@ def daily_targets():
 
 def _daily_targets():
     incoming = create_period_request(request.args.get("period"))
-    now = datetime.now()
-    try:
-        period = Period(incoming.period)
-    except ValueError:
+    time_window = business_rules.resolve_period_window(incoming.period)
+    if time_window is None:
         return error("period must be day, week or month")
-
-    if period == Period.DAY:
-        start = now - timedelta(days=1)
-    elif period == Period.WEEK:
-        start = now - timedelta(days=7)
-    else:
-        start = now - timedelta(days=30)
+    period = Period(incoming.period)
 
     data = DataTargetFacade.get_instance()
     user_data = data.get_user()
@@ -355,36 +300,14 @@ def _daily_targets():
     saved_user = user_data
     log_records = data.get_logs()
     activity_records = data.get_activities()
-    total = 0
-    for item in log_records:
-        when = datetime.strptime(item.logged_at, "%Y-%m-%dT%H:%M:%S")
-        if not (start <= when <= now):
-            continue
-        row = next(
-            (activity for activity in activity_records if activity.name == item.type),
-            None,
-        )
-        if row is not None:
-            total += burned_calories(row.calories_per_60_min, item.minutes)
-
-    if period == Period.DAY:
-        weekly_calories = total * 7
-    elif period == Period.WEEK:
-        weekly_calories = total
-    else:
-        weekly_calories = int(round(total * 7 / 30))
-
-    level = ActivityLevel.NOT_ACTIVE
-    for name in (
-        ActivityLevel.NOT_ACTIVE,
-        ActivityLevel.LITTLE_ACTIVITY,
-        ActivityLevel.MODERATE,
-        ActivityLevel.ACTIVE,
-        ActivityLevel.VERY_ACTIVE,
-    ):
-        band = LIFESTYLE_ACTIVITY[name][gender]
-        if weekly_calories >= band["min_calories_per_week"]:
-            level = name
+    total, _ = business_rules.sum_burned_calories(
+        activities=activity_records,
+        logs=log_records,
+        start=time_window.start,
+        end=time_window.end,
+    )
+    weekly_calories = business_rules.scale_calories(total, period)
+    level = business_rules.choose_lifestyle(weekly_calories, gender)
 
     try:
         payload = DataTargetFacade.get_instance().get_targets(
@@ -396,7 +319,7 @@ def _daily_targets():
             saved_user.goal,
         )
     except MacrosAdapterError:
-        return error("could not load daily targets"), 502
+        return error("could not load daily targets", 502)
 
     activity_level = level.value.replace("_", " ")
     response = create_targets_response(
